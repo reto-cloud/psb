@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Pricenow — Price Strategy Builder</title>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap" rel="stylesheet"/>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: 'DM Sans', sans-serif; background: #0D2137; }
+    input[type=range] { -webkit-appearance: none; height: 4px; border-radius: 2px; background: #CBD5E0; outline: none; }
+    input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 16px; height: 16px; border-radius: 50%; background: #1A5FA8; cursor: pointer; border: 2px solid white; box-shadow: 0 1px 4px rgba(0,0,0,.2); }
+    button { font-family: 'DM Sans', sans-serif; }
+    ::-webkit-scrollbar { width: 6px; } ::-webkit-scrollbar-track { background: #f1f1f1; } ::-webkit-scrollbar-thumb { background: #CBD5E0; border-radius: 3px; }
+    @keyframes fadein { from { opacity:0; transform:translateY(8px); } to { opacity:1; transform:translateY(0); } }
+    .fadein { animation: fadein .25s ease; }
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.4} }
+    .pulse { animation: pulse 2s infinite; }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useCallback } = React;
+
+// ── Palette ─────────────────────────────────────────────────────
+const C = {
+  navy:"#0D2137", blue:"#1A5FA8", sky:"#3B9DD2",
+  lb:"#D6EAF8", ll:"#EBF5FB",
+  green:"#1A7A3C", lg:"#D5F0E0",
+  amber:"#B8610A", la:"#FEF3E2",
+  red:"#B80000", gray:"#4A5568", mid:"#9AA5B4",
+  light:"#F7F8FA", white:"#FFFFFF",
+};
+
+// ── Booking curve (deterministic Gompertz) ──────────────────────
+function gompertz(tau, inf, spd) {
+  const x = (60 - tau) / 60;
+  return Math.max(0, Math.min(1, Math.exp(-Math.exp(-spd * (x - inf)))));
+}
+const CURVES = {
+  adelboden: { inf:0.55, spd:5.5, color:C.blue,  label:"Adelboden 22–24" },
+  nendaz:    { inf:0.45, spd:4.8, color:C.sky,   label:"Nendaz 21–24"    },
+  saintefoy: { inf:0.65, spd:6.2, color:C.green, label:"Sainte-Foy 23–24"},
+};
+
+const MATCHES = [
+  { resort:"Adelboden",  key:"adelboden", seasons:"2022–2024", sim:94, inf:"D-18", eb:"34%", lm:"12%" },
+  { resort:"Nendaz",     key:"nendaz",    seasons:"2021–2024", sim:88, inf:"D-14", eb:"28%", lm:"18%" },
+  { resort:"Sainte-Foy", key:"saintefoy", seasons:"2023–2024", sim:85, inf:"D-22", eb:"41%", lm:"9%"  },
+];
+
+const PRODUCTS = [
+  { name:"Ski Adult 1d",  status:"ok",      price:82,  trend:"+3"  },
+  { name:"Ski Adult 2d",  status:"warning", price:154, trend:"+1"  },
+  { name:"Ski Junior 1d", status:"ok",      price:57,  trend:"+2"  },
+  { name:"6-Tagespass",   status:"anomaly", price:348, trend:"+18" },
+  { name:"Jahreskarte",   status:"ok",      price:640, trend:"0"   },
+];
+
+// ── SVG Chart ───────────────────────────────────────────────────
+function Chart({ curveKey="adelboden", day=22, h=190 }) {
+  const W=520, H=h, PL=42, PR=14, PT=14, PB=32;
+  const cw=W-PL-PR, ch=H-PT-PB;
+  const cv = CURVES[curveKey]||CURVES.adelboden;
+  const xs = tau => PL+((60-tau)/60)*cw;
+  const ys = v   => PT+(1-v)*ch;
+  const pts = Array.from({length:61},(_,i)=>({ tau:60-i, v:gompertz(60-i,cv.inf,cv.spd) }));
+  const p10 = pts.map(p=>({...p,v:Math.max(0,p.v-0.09)}));
+  const p90 = pts.map(p=>({...p,v:Math.min(1,p.v+0.09)}));
+  const path = arr => arr.map((p,i)=>`${i===0?"M":"L"}${xs(p.tau).toFixed(1)},${ys(p.v).toFixed(1)}`).join(" ");
+  const band = [...p90,...[...p10].reverse()].map((p,i)=>`${i===0?"M":"L"}${xs(p.tau).toFixed(1)},${ys(p.v).toFixed(1)}`).join(" ")+"Z";
+  const curPt = pts.find(p=>p.tau===day)||pts[22];
+  const realV = Math.min(1, curPt.v*1.13);
+  const anom  = realV > curPt.v+0.07;
+  return (
+    <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{display:"block"}}>
+      {[0,.25,.5,.75,1].map(v=>(
+        <g key={v}>
+          <line x1={PL} x2={W-PR} y1={ys(v)} y2={ys(v)} stroke="#E2E8F0" strokeWidth="1" strokeDasharray="3,3"/>
+          <text x={PL-5} y={ys(v)+4} fontSize="9" fill={C.mid} textAnchor="end">{Math.round(v*100)}%</text>
+        </g>
+      ))}
+      {[60,45,30,15,7,0].map(tau=>(
+        <g key={tau}>
+          <line x1={xs(tau)} x2={xs(tau)} y1={PT} y2={H-PB} stroke="#E2E8F0" strokeWidth="1" strokeDasharray="3,3"/>
+          <text x={xs(tau)} y={H-PB+14} fontSize="9" fill={C.mid} textAnchor="middle">D-{tau}</text>
+        </g>
+      ))}
+      <path d={band} fill={cv.color} fillOpacity="0.1"/>
+      <path d={path(p10)} fill="none" stroke={cv.color} strokeWidth="1" strokeDasharray="4,3" strokeOpacity="0.4"/>
+      <path d={path(p90)} fill="none" stroke={cv.color} strokeWidth="1" strokeDasharray="4,3" strokeOpacity="0.4"/>
+      <path d={path(pts)} fill="none" stroke={cv.color} strokeWidth="2.5"/>
+      <line x1={xs(day)} x2={xs(day)} y1={PT} y2={H-PB} stroke={anom?C.amber:C.gray} strokeWidth="1.5" strokeDasharray="5,3"/>
+      <circle cx={xs(day)} cy={ys(realV)} r="5" fill={anom?C.amber:C.green} stroke="white" strokeWidth="2"/>
+      <circle cx={xs(curPt.tau)} cy={ys(curPt.v)} r="3.5" fill="white" stroke={cv.color} strokeWidth="2"/>
+      {anom && <text x={xs(day)+8} y={ys(realV)-8} fontSize="9" fill={C.amber} fontWeight="600">+13% vs. erwartet</text>}
+      <text x={PL+4} y={PT+11} fontSize="9" fill={C.navy} fontWeight="600">P10 / P50 / P90</text>
+    </svg>
+  );
+}
+
+// ── Price preview ───────────────────────────────────────────────
+function PricePreview({ bp, ebd }) {
+  const scens = [
+    { l:"Peak (D-0)",   tau:0,  ut:0.95, bg:C.la, ac:C.amber },
+    { l:"Normal (D-7)", tau:7,  ut:0.65, bg:C.light,ac:C.gray },
+    { l:"Früh (D-30)",  tau:30, ut:0.40, bg:C.ll,  ac:C.blue  },
+    { l:"VVK (D-60)",   tau:60, ut:0.20, bg:C.ll,  ac:C.sky   },
+  ];
+  return (
+    <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr 1fr",gap:8}}>
+      {scens.map(s=>{
+        const discount = ebd * Math.min(1,s.tau/50) * Math.max(0,1-s.ut);
+        const price = bp*(1-discount);
+        return (
+          <div key={s.l} style={{background:s.bg,borderRadius:8,padding:"10px 12px",borderLeft:`3px solid ${s.ac}`}}>
+            <div style={{fontSize:10,color:C.gray,marginBottom:4}}>{s.l}</div>
+            <div style={{fontSize:21,fontWeight:700,color:C.navy}}>CHF {price.toFixed(0)}</div>
+            {discount>0.005 && <div style={{fontSize:10,color:s.ac,marginTop:2}}>EBD: -{(discount*100).toFixed(0)}%</div>}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+// ── Helpers ─────────────────────────────────────────────────────
+const Card = ({children,style={}}) => (
+  <div style={{background:"white",borderRadius:12,padding:24,boxShadow:"0 2px 14px rgba(0,0,0,.07)",...style}}>
+    {children}
+  </div>
+);
+const SLabel = ({t}) => (
+  <div style={{fontSize:11,fontWeight:700,color:C.blue,textTransform:"uppercase",letterSpacing:1,marginBottom:12}}>{t}</div>
+);
+const Btn = ({label,primary,onClick,small}) => (
+  <button onClick={onClick} style={{
+    padding:small?"6px 14px":"9px 22px",
+    background:primary?`linear-gradient(135deg,${C.blue},${C.sky})`:"white",
+    border:primary?"none":`1px solid ${C.mid}`,
+    borderRadius:8,cursor:"pointer",color:primary?"white":C.gray,
+    fontSize:small?12:13,fontWeight:600,transition:"opacity .15s",
+  }}>{label}</button>
+);
+
+// ── App ─────────────────────────────────────────────────────────
+function App() {
+  const [tab,setTab]         = useState("wizard");
+  const [step,setStep]       = useState(0);
+  const [selMatch,setSelMatch]= useState(null);
+  const [bp,setBp]           = useState(76);
+  const [ebd,setEbd]         = useState(0.23);
+  const [curve,setCurve]     = useState("adelboden");
+  const [selProd,setSelProd] = useState(0);
+  const [simDelta,setSimDelta]= useState(10);
+  const [wizOpts,setWizOpts] = useState({type:null,dyn:null,ebd:null});
+
+  const TABS = [
+    {id:"wizard",  icon:"✦", label:"Strategy Wizard"},
+    {id:"editor",  icon:"⚙", label:"Price Model Editor"},
+    {id:"curves",  icon:"↗", label:"Booking Curve Studio"},
+    {id:"dash",    icon:"◉", label:"Live Dashboard"},
+    {id:"sim",     icon:"◈", label:"What-If Simulator"},
+  ];
+  const STEPS = ["Produkttyp","Preisdynamik","Frühbucher","Datenbasis","Review"];
+
+  return (
+    <div style={{fontFamily:"'DM Sans',sans-serif",background:"#0D2137",minHeight:"100vh"}}>
+
+      {/* ── Topbar ── */}
+      <div style={{background:"#0D2137",padding:"12px 24px",display:"flex",alignItems:"center",gap:16,borderBottom:"1px solid #1A3556"}}>
+        <div style={{display:"flex",alignItems:"center",gap:10}}>
+          <div style={{width:32,height:32,borderRadius:8,background:`linear-gradient(135deg,${C.blue},${C.sky})`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:16,color:"white",fontWeight:800}}>P</div>
+          <span style={{color:"white",fontWeight:700,fontSize:15}}>Pricenow</span>
+          <span style={{color:"#4A6080",fontSize:15}}>/</span>
+          <span style={{color:"#9AA5B4",fontSize:14}}>Price Strategy Builder</span>
+        </div>
+        <div style={{flex:1}}/>
+        {[{icon:"⚠",n:1,l:"Anomalie",c:C.amber},{icon:"◎",n:5,l:"Produkte",c:"#9AA5B4"}].map(b=>(
+          <div key={b.l} style={{background:"#172B44",borderRadius:8,padding:"6px 14px",display:"flex",alignItems:"center",gap:6,fontSize:12,color:b.c}}>
+            <span>{b.icon}</span><span style={{color:"white",fontWeight:700}}>{b.n}</span><span style={{color:"#9AA5B4"}}>{b.l}</span>
+          </div>
+        ))}
+      </div>
+
+      {/* ── Tabs ── */}
+      <div style={{background:"#0F1E30",padding:"0 24px",display:"flex",borderBottom:"1px solid #1A3556",overflowX:"auto"}}>
+        {TABS.map(t=>(
+          <button key={t.id} onClick={()=>setTab(t.id)} style={{
+            padding:"11px 16px",background:tab===t.id?C.blue:"transparent",border:"none",
+            color:tab===t.id?"white":"#9AA5B4",fontSize:13,fontWeight:tab===t.id?600:400,
+            cursor:"pointer",borderRadius:"6px 6px 0 0",display:"flex",alignItems:"center",gap:6,
+            whiteSpace:"nowrap",transition:"all .15s",
+          }}>
+            <span style={{fontSize:11}}>{t.icon}</span>{t.label}
+          </button>
+        ))}
+      </div>
+
+      {/* ── Content ── */}
+      <div className="fadein" style={{background:"#F0F4F8",minHeight:"calc(100vh - 106px)",padding:24,overflowY:"auto"}}>
+
+        {/* ════ WIZARD ════ */}
+        {tab==="wizard" && (
+          <div style={{maxWidth:800,margin:"0 auto"}}>
+            <h1 style={{fontSize:22,fontWeight:700,color:C.navy,margin:"0 0 4px"}}>Strategy Wizard</h1>
+            <p style={{color:C.gray,fontSize:13,margin:"0 0 24px"}}>Neues Produkt in 5 Schritten konfigurieren</p>
+
+            {/* Progress bar */}
+            <div style={{display:"flex",marginBottom:28}}>
+              {STEPS.map((s,i)=>(
+                <div key={i} style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",position:"relative"}}>
+                  {i<STEPS.length-1 && <div style={{position:"absolute",top:13,left:"50%",right:"-50%",height:2,background:i<step?C.blue:"#CBD5E0",zIndex:0}}/>}
+                  <div onClick={()=>i<step&&setStep(i)} style={{
+                    width:28,height:28,borderRadius:"50%",zIndex:1,
+                    background:i<step?C.blue:i===step?C.navy:"#CBD5E0",
+                    color:"white",display:"flex",alignItems:"center",justifyContent:"center",
+                    fontSize:12,fontWeight:700,marginBottom:6,
+                    cursor:i<step?"pointer":"default",transition:"all .2s",
+                  }}>{i<step?"✓":i+1}</div>
+                  <div style={{fontSize:11,color:i===step?C.navy:C.mid,fontWeight:i===step?700:400,textAlign:"center"}}>{s}</div>
+                </div>
+              ))}
+            </div>
+
+            <Card>
+              {/* Step 0 */}
+              {step===0 && <>
+                <h2 style={{fontSize:17,color:C.navy,margin:"0 0 18px",fontWeight:700}}>Schritt 1: Was verkauft ihr?</h2>
+                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:12}}>
+                  {[["⛷","Skitag / Tageskarte"],["🎫","Mehrtagespass"],["📅","Jahreskarte"],["🎁","Bundle (Ski+Therme)"],["🍽","Food & Beverage"],["🛍","Merchandise"]].map(([icon,label],i)=>(
+                    <div key={label} onClick={()=>{setWizOpts(o=>({...o,type:i}));setStep(1);}} style={{
+                      border:`2px solid ${wizOpts.type===i?C.blue:"#E2E8F0"}`,borderRadius:10,
+                      padding:"14px 16px",cursor:"pointer",
+                      background:wizOpts.type===i?C.lb:"white",transition:"all .15s",
+                    }}>
+                      <div style={{fontSize:22,marginBottom:6}}>{icon}</div>
+                      <div style={{fontSize:13,fontWeight:600,color:C.navy}}>{label}</div>
+                    </div>
+                  ))}
+                </div>
+              </>}
+
+              {/* Step 1 */}
+              {step===1 && <>
+                <h2 style={{fontSize:17,color:C.navy,margin:"0 0 18px",fontWeight:700}}>Schritt 2: Soll der Preis auf Nachfrage reagieren?</h2>
+                {[
+                  {l:"Ja — Eigene Nachfragedaten vorhanden",s:"Mind. 2 Saisons Buchungsdaten",badge:"Empfohlen",v:0},
+                  {l:"Ja — Daten aus dem Pricenow-Netzwerk",s:"Ähnliches Resort wird vorgeschlagen",badge:"Schnellstart",v:1},
+                  {l:"Nein — Statischer Basispreis",s:"Manuell gesetzter Tagespreis",badge:"",v:2},
+                ].map(o=>(
+                  <div key={o.v} onClick={()=>{setWizOpts(p=>({...p,dyn:o.v}));setStep(2);}} style={{
+                    border:`2px solid ${wizOpts.dyn===o.v?C.blue:"#E2E8F0"}`,borderRadius:10,
+                    padding:16,marginBottom:10,cursor:"pointer",
+                    background:wizOpts.dyn===o.v?C.lb:"white",
+                    display:"flex",alignItems:"center",gap:14,
+                  }}>
+                    <div style={{flex:1}}>
+                      <div style={{fontWeight:600,color:C.navy,fontSize:14}}>{o.l}</div>
+                      <div style={{fontSize:12,color:C.gray,marginTop:3}}>{o.s}</div>
+                    </div>
+                    {o.badge && <div style={{background:C.blue,color:"white",fontSize:11,padding:"3px 10px",borderRadius:20,fontWeight:600,whiteSpace:"nowrap"}}>{o.badge}</div>}
+                  </div>
+                ))}
+              </>}
+
+              {/* Step 2 */}
+              {step===2 && <>
+                <h2 style={{fontSize:17,color:C.navy,margin:"0 0 18px",fontWeight:700}}>Schritt 3: Gibt es Frühbucherrabatte?</h2>
+                {[
+                  {l:"Ja — Dynamischer EBD",s:"Rabatt basiert auf Nachfrageprognose",badge:"Frühbucher optimiert",v:0},
+                  {l:"Ja — Fester Rabatt",s:"z.B. 23% bis 14 Tage vorher",badge:"Frühbucher einfach",v:1},
+                  {l:"Nein",s:"Kein Frühbucherrabatt",badge:"",v:2},
+                ].map(o=>(
+                  <div key={o.v} onClick={()=>{setWizOpts(p=>({...p,ebd:o.v}));setStep(3);}} style={{
+                    border:`2px solid ${wizOpts.ebd===o.v?C.blue:"#E2E8F0"}`,borderRadius:10,
+                    padding:16,marginBottom:10,cursor:"pointer",
+                    background:wizOpts.ebd===o.v?C.lb:"white",
+                    display:"flex",alignItems:"center",gap:14,
+                  }}>
+                    <div style={{flex:1}}>
+                      <div style={{fontWeight:600,color:C.navy}}>{o.l}</div>
+                      <div style={{fontSize:12,color:C.gray,marginTop:3}}>{o.s}</div>
+                    </div>
+                    {o.badge && <div style={{background:C.ll,color:C.blue,fontSize:11,padding:"3px 10px",borderRadius:20,fontWeight:600}}>{o.badge}</div>}
+                  </div>
+                ))}
+              </>}
+
+              {/* Step 3 */}
+              {step===3 && <>
+                <h2 style={{fontSize:17,color:C.navy,margin:"0 0 10px",fontWeight:700}}>Schritt 4: Referenz-Resort wählen</h2>
+                <div style={{background:C.lb,borderRadius:8,padding:"10px 14px",marginBottom:16,borderLeft:`4px solid ${C.blue}`,fontSize:13}}>
+                  <strong style={{color:C.navy}}>Network Intelligence:</strong>
+                  <span style={{color:C.gray}}> Pricenow empfiehlt basierend auf eurer Kapazität:</span>
+                </div>
+                {MATCHES.map((m,i)=>(
+                  <div key={m.resort} onClick={()=>{setSelMatch(i);setCurve(m.key);}} style={{
+                    border:`2px solid ${selMatch===i?C.blue:"#E2E8F0"}`,borderRadius:10,
+                    padding:14,marginBottom:10,cursor:"pointer",
+                    background:selMatch===i?C.lb:"white",
+                  }}>
+                    <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:8}}>
+                      <span style={{fontWeight:700,color:C.navy,fontSize:15}}>{m.resort}</span>
+                      <span style={{fontSize:12,color:C.gray}}>{m.seasons}</span>
+                      <div style={{marginLeft:"auto",background:m.sim>=90?C.green:C.sky,color:"white",padding:"2px 10px",borderRadius:20,fontSize:12,fontWeight:700}}>{m.sim}%</div>
+                    </div>
+                    <div style={{display:"flex",gap:20,fontSize:12,color:C.gray}}>
+                      <span>Inflektionspunkt: <strong style={{color:C.navy}}>{m.inf}</strong></span>
+                      <span>Frühbucher: <strong style={{color:C.navy}}>{m.eb}</strong></span>
+                      <span>Last-Minute: <strong style={{color:C.navy}}>{m.lm}</strong></span>
+                    </div>
+                  </div>
+                ))}
+                {selMatch!==null && (
+                  <div style={{border:"1px solid #E2E8F0",borderRadius:10,padding:16,marginTop:4}}>
+                    <div style={{fontSize:12,color:C.mid,fontWeight:700,marginBottom:8}}>Booking Curve Preview — {MATCHES[selMatch].resort}</div>
+                    <Chart curveKey={MATCHES[selMatch].key} day={30}/>
+                  </div>
+                )}
+                <div style={{display:"flex",justifyContent:"flex-end",gap:10,marginTop:16}}>
+                  <Btn label="← Zurück" onClick={()=>setStep(2)}/>
+                  <Btn label="Weiter →" primary onClick={()=>selMatch!==null&&setStep(4)}/>
+                </div>
+              </>}
+
+              {/* Step 4 */}
+              {step===4 && <>
+                <h2 style={{fontSize:17,color:C.navy,margin:"0 0 20px",fontWeight:700}}>Schritt 5: Konfiguration bestätigen</h2>
+                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12,marginBottom:20}}>
+                  {[["Template","Nachfrageorientiert"],["Datenbasis",selMatch!==null?MATCHES[selMatch].resort+" "+MATCHES[selMatch].seasons:"—"],["Frühbucherrabatt","Ja, dynamisch (max. 23%)"],["Abbaukurve","Zeit + Auslastung"]].map(([k,v])=>(
+                    <div key={k} style={{background:C.light,borderRadius:8,padding:14}}>
+                      <div style={{fontSize:11,color:C.mid,marginBottom:4}}>{k}</div>
+                      <div style={{fontSize:15,fontWeight:700,color:C.navy}}>{v}</div>
+                    </div>
+                  ))}
+                </div>
+                <div style={{background:C.lg,borderRadius:8,padding:14,borderLeft:`4px solid ${C.green}`,marginBottom:20}}>
+                  <div style={{fontWeight:700,color:C.green,fontSize:13}}>✓ Konfiguration vollständig</div>
+                  <div style={{fontSize:12,color:C.gray,marginTop:4}}>Produkt wird als "Ski Adult 1d" angelegt.</div>
+                </div>
+                <div style={{display:"flex",justifyContent:"flex-end",gap:10}}>
+                  <Btn label="← Zurück" onClick={()=>setStep(3)}/>
+                  <Btn label="Erstellen & zu Editor →" primary onClick={()=>setTab("editor")}/>
+                </div>
+              </>}
+
+              {step<3 && step>0 && (
+                <div style={{display:"flex",justifyContent:"flex-end",marginTop:20}}>
+                  <Btn label="← Zurück" onClick={()=>setStep(s=>s-1)}/>
+                </div>
+              )}
+            </Card>
+          </div>
+        )}
+
+        {/* ════ EDITOR ════ */}
+        {tab==="editor" && (
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:24,maxWidth:1080,margin:"0 auto"}}>
+            <Card>
+              <h2 style={{margin:"0 0 22px",fontSize:16,color:C.navy,fontWeight:700}}>Price Model Editor — Ski Adult 1d</h2>
+              <SLabel t="1. Basispreis"/>
+              <div style={{display:"flex",gap:8,marginBottom:14}}>
+                {["Statisch","Datenbasiert"].map(o=>(
+                  <button key={o} style={{padding:"6px 14px",borderRadius:6,border:`2px solid ${o==="Datenbasiert"?C.blue:"#E2E8F0"}`,background:o==="Datenbasiert"?C.lb:"white",color:o==="Datenbasiert"?C.blue:C.gray,fontSize:12,fontWeight:600,cursor:"pointer"}}>{o}</button>
+                ))}
+              </div>
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:10,marginBottom:24}}>
+                {[["Min DBR","67",false],["Med DBR",String(bp),true],["Max DBR","85",false]].map(([l,v,act])=>(
+                  <div key={l}>
+                    <div style={{fontSize:11,color:C.mid,marginBottom:4}}>{l}</div>
+                    <div style={{border:`2px solid ${act?C.blue:"#E2E8F0"}`,borderRadius:8,padding:"8px 10px",background:act?C.lb:"white"}}>
+                      <div style={{display:"flex",alignItems:"center",gap:6}}>
+                        <span style={{fontSize:10,color:C.mid}}>CHF</span>
+                        {act
+                          ? <input type="range" min={55} max={110} value={bp} onChange={e=>setBp(+e.target.value)} style={{flex:1,accentColor:C.blue}}/>
+                          : <div style={{flex:1,height:4,background:"#E2E8F0",borderRadius:2}}/>
+                        }
+                        <span style={{fontSize:14,fontWeight:700,color:C.navy,minWidth:28}}>{act?bp:v}</span>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <SLabel t="2. Frühbucherrabatt (EBD)"/>
+              <div style={{display:"flex",gap:8,marginBottom:12}}>
+                {["Ja","Nein"].map(o=>(
+                  <button key={o} style={{padding:"6px 14px",borderRadius:6,border:`2px solid ${o==="Ja"?C.blue:"#E2E8F0"}`,background:o==="Ja"?C.lb:"white",color:o==="Ja"?C.blue:C.gray,fontSize:12,fontWeight:600,cursor:"pointer"}}>{o}</button>
+                ))}
+              </div>
+              <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:12}}>
+                <span style={{fontSize:13,color:C.navy,whiteSpace:"nowrap"}}>max. EBD:</span>
+                <input type="range" min={0} max={50} step={1} value={Math.round(ebd*100)} onChange={e=>setEbd(e.target.value/100)} style={{flex:1,accentColor:C.blue}}/>
+                <span style={{fontSize:18,fontWeight:700,color:C.navy,minWidth:44}}>{Math.round(ebd*100)}%</span>
+              </div>
+              <div style={{display:"flex",gap:8,marginBottom:24}}>
+                {["Zeit","Auslastung","Kombiniert"].map((c,i)=>(
+                  <div key={c} style={{padding:"5px 10px",borderRadius:6,background:i===2?C.lb:"white",border:`1px solid ${i===2?C.blue:"#E2E8F0"}`,fontSize:11,color:i===2?C.blue:C.gray,cursor:"pointer"}}>{c}</div>
+                ))}
+              </div>
+
+              <SLabel t="3. Attribut-Multiplikatoren"/>
+              <table style={{width:"100%",fontSize:12,borderCollapse:"collapse"}}>
+                <thead><tr>{["Variante","Mult.","Endpreis","Status"].map(h=>(
+                  <th key={h} style={{textAlign:"left",padding:"6px 8px",color:C.mid,fontWeight:600,borderBottom:"1px solid #E2E8F0"}}>{h}</th>
+                ))}</tr></thead>
+                <tbody>
+                  {[["Adult 1d",1.00,true],["Adult 2d",1.85,false],["Junior 1d",0.70,false],["Child 1d",0.40,false]].map(([n,m,base])=>(
+                    <tr key={n} style={{background:base?C.ll:"white"}}>
+                      <td style={{padding:"7px 8px",fontWeight:base?700:400,color:C.navy}}>{n}{base&&<span style={{fontSize:10,color:C.blue}}> ★</span>}</td>
+                      <td style={{padding:"7px 8px",color:C.gray}}>{m.toFixed(2)}</td>
+                      <td style={{padding:"7px 8px",fontWeight:600,color:C.navy}}>CHF {(bp*m).toFixed(0)}</td>
+                      <td style={{padding:"7px 8px",color:C.green,fontSize:13}}>✓</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </Card>
+
+            <div style={{display:"flex",flexDirection:"column",gap:16}}>
+              <Card>
+                <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:16}}>
+                  <h2 style={{margin:0,fontSize:16,color:C.navy,fontWeight:700}}>Live Preview</h2>
+                  <div className="pulse" style={{width:8,height:8,borderRadius:"50%",background:C.green}}/>
+                  <span style={{fontSize:11,color:C.green}}>Echtzeit</span>
+                </div>
+                <PricePreview bp={bp} ebd={ebd}/>
+              </Card>
+              <Card>
+                <h3 style={{margin:"0 0 10px",fontSize:14,color:C.navy,fontWeight:700}}>Booking Curve ({CURVES[curve].label})</h3>
+                <Chart curveKey={curve} day={22}/>
+              </Card>
+              <div style={{background:C.lb,borderRadius:12,padding:16,borderLeft:`4px solid ${C.blue}`}}>
+                <div style={{fontSize:13,fontWeight:700,color:C.navy,marginBottom:8}}>⚙ Validierung</div>
+                {[[true,`Basispreis CHF ${bp} im historischen Bereich (67–85)`],[true,`EBD ${Math.round(ebd*100)}% < Limit (40%) — OK`],[true,"Attribut-Multiplikatoren konsistent"],[false,"Min-Preis Adult 1d nicht gesetzt — Empfehlung: CHF 51"]].map(([ok,msg],i)=>(
+                  <div key={i} style={{fontSize:12,color:ok?C.green:C.amber,marginBottom:3}}>{ok?"✓":"⚠"} {msg}</div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ════ CURVES ════ */}
+        {tab==="curves" && (
+          <div style={{maxWidth:980,margin:"0 auto"}}>
+            <h1 style={{fontSize:22,fontWeight:700,color:C.navy,margin:"0 0 4px"}}>Booking Curve Studio</h1>
+            <p style={{color:C.gray,fontSize:13,margin:"0 0 20px"}}>Visualisierung, Kalibrierung und Netzwerk-Bibliothek</p>
+            <div style={{display:"grid",gridTemplateColumns:"2fr 1fr",gap:20}}>
+              <Card>
+                <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:14,flexWrap:"wrap"}}>
+                  <h2 style={{margin:0,fontSize:16,color:C.navy,fontWeight:700}}>Kurven-Visualisierung</h2>
+                  <div style={{marginLeft:"auto",display:"flex",gap:6,flexWrap:"wrap"}}>
+                    {Object.entries(CURVES).map(([k,cv])=>(
+                      <button key={k} onClick={()=>setCurve(k)} style={{padding:"4px 10px",borderRadius:6,border:`2px solid ${curve===k?cv.color:"#E2E8F0"}`,background:curve===k?cv.color:"white",color:curve===k?"white":C.gray,fontSize:11,fontWeight:600,cursor:"pointer"}}>{cv.label}</button>
+                    ))}
+                  </div>
+                </div>
+                <Chart curveKey={curve} day={18} h={210}/>
+                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:10,marginTop:16}}>
+                  {[["Inflektionspunkt","D-18","Buchungsbeschleunigung"],["Frühbucher-Quote","34%","Buchungen >D-30"],["Last-Minute-Quote","12%","Buchungen <D-7"]].map(([l,v,s])=>(
+                    <div key={l} style={{background:C.light,borderRadius:8,padding:12}}>
+                      <div style={{fontSize:10,color:C.mid}}>{l}</div>
+                      <div style={{fontSize:22,fontWeight:700,color:C.navy}}>{v}</div>
+                      <div style={{fontSize:10,color:C.gray}}>{s}</div>
+                    </div>
+                  ))}
+                </div>
+              </Card>
+              <div style={{display:"flex",flexDirection:"column",gap:16}}>
+                <Card style={{padding:16}}>
+                  <h3 style={{margin:"0 0 12px",fontSize:14,color:C.navy,fontWeight:700}}>Live-Signal</h3>
+                  <div style={{background:C.la,borderRadius:8,padding:12,borderLeft:`3px solid ${C.amber}`,marginBottom:12}}>
+                    <div style={{fontSize:12,fontWeight:700,color:C.amber}}>⚠ Abweichung erkannt</div>
+                    <div style={{fontSize:11,color:C.gray,marginTop:4}}>Buchungsstand +13% über P50-Kurve bei D-18.</div>
+                  </div>
+                  {[["Buchungen realisiert","2'842","+13%",C.amber],["Erwartet P50","2'538","",C.gray],["Konfidenzband","2'310–2'750","",C.gray]].map(([l,v,b,bc])=>(
+                    <div key={l} style={{display:"flex",justifyContent:"space-between",padding:"6px 0",borderBottom:"1px solid #F0F4F8",fontSize:12}}>
+                      <span style={{color:C.gray}}>{l}</span>
+                      <span style={{fontWeight:600,color:C.navy}}>{v} {b&&<span style={{color:bc}}>{b}</span>}</span>
+                    </div>
+                  ))}
+                </Card>
+                <Card style={{padding:16}}>
+                  <h3 style={{margin:"0 0 12px",fontSize:14,color:C.navy,fontWeight:700}}>Netzwerk-Bibliothek</h3>
+                  {MATCHES.map((m,i)=>(
+                    <div key={m.resort} onClick={()=>setCurve(m.key)} style={{padding:"8px 10px",borderRadius:8,marginBottom:6,cursor:"pointer",background:curve===m.key?C.lb:C.light,border:`1px solid ${curve===m.key?C.blue:"transparent"}`,display:"flex",alignItems:"center",gap:8}}>
+                      <div style={{width:8,height:8,borderRadius:"50%",background:Object.values(CURVES)[i].color}}/>
+                      <div style={{flex:1}}>
+                        <div style={{fontSize:12,fontWeight:600,color:C.navy}}>{m.resort}</div>
+                        <div style={{fontSize:10,color:C.mid}}>{m.seasons}</div>
+                      </div>
+                      <div style={{fontSize:11,fontWeight:700,color:C.green}}>{m.sim}%</div>
+                    </div>
+                  ))}
+                </Card>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ════ DASHBOARD ════ */}
+        {tab==="dash" && (
+          <div style={{maxWidth:1080,margin:"0 auto"}}>
+            <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:20}}>
+              <h1 style={{fontSize:22,fontWeight:700,color:C.navy,margin:0}}>Live Dashboard</h1>
+              <div style={{background:C.la,color:C.amber,fontSize:12,padding:"4px 12px",borderRadius:20,fontWeight:600}}>⚠ 1 Anomalie aktiv</div>
+            </div>
+            <div style={{display:"grid",gridTemplateColumns:"220px 1fr",gap:20}}>
+              <Card style={{padding:16}}>
+                <div style={{fontSize:11,fontWeight:700,color:C.mid,textTransform:"uppercase",letterSpacing:1,marginBottom:12}}>Produkte</div>
+                {PRODUCTS.map((p,i)=>(
+                  <div key={p.name} onClick={()=>setSelProd(i)} style={{padding:"10px 12px",borderRadius:8,marginBottom:6,cursor:"pointer",background:selProd===i?C.lb:C.light,border:`1px solid ${selProd===i?C.blue:"transparent"}`,display:"flex",alignItems:"center",gap:8}}>
+                    <div style={{width:8,height:8,borderRadius:"50%",flexShrink:0,background:p.status==="ok"?C.green:p.status==="anomaly"?C.amber:C.red}}/>
+                    <div style={{flex:1}}>
+                      <div style={{fontSize:12,fontWeight:600,color:C.navy}}>{p.name}</div>
+                      <div style={{fontSize:11,color:C.gray}}>CHF {p.price}</div>
+                    </div>
+                    {p.trend!=="0"&&<div style={{fontSize:11,color:C.green,fontWeight:600}}>{p.trend}%</div>}
+                  </div>
+                ))}
+              </Card>
+              <div style={{display:"flex",flexDirection:"column",gap:16}}>
+                {PRODUCTS[selProd].status==="anomaly"&&(
+                  <div style={{background:C.la,borderRadius:12,padding:16,border:`2px solid ${C.amber}`}}>
+                    <div style={{fontSize:14,fontWeight:700,color:C.amber,marginBottom:6}}>⚠ Anomalie: {PRODUCTS[selProd].name}</div>
+                    <div style={{fontSize:13,color:C.gray,marginBottom:12}}>Buchungsstand +18% über der erwarteten P50-Kurve (D-22). Empfehlung: EBD früher abbauen.</div>
+                    <div style={{display:"flex",gap:10}}>
+                      <Btn label="EBD anpassen" primary small onClick={()=>setTab("editor")}/>
+                      <Btn label="Ignorieren" small onClick={()=>{}}/>
+                    </div>
+                  </div>
+                )}
+                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr 1fr",gap:12}}>
+                  {[["Heute publiziert",`CHF ${PRODUCTS[selProd].price}`,"Adult 1d"],["EBD aktiv",`${Math.round(ebd*100)}%`,"von max. 23%"],["Buchungen heute","347","+18% vs. P50"],["Revenue YTD","CHF 124k","+6% vs. Budget"]].map(([l,v,s])=>(
+                    <div key={l} style={{background:"white",borderRadius:10,padding:16,boxShadow:"0 2px 8px rgba(0,0,0,.05)"}}>
+                      <div style={{fontSize:11,color:C.mid,marginBottom:4}}>{l}</div>
+                      <div style={{fontSize:22,fontWeight:700,color:C.navy}}>{v}</div>
+                      <div style={{fontSize:11,color:C.gray}}>{s}</div>
+                    </div>
+                  ))}
+                </div>
+                <Card>
+                  <h3 style={{margin:"0 0 10px",fontSize:14,color:C.navy,fontWeight:700}}>Booking Curve — {PRODUCTS[selProd].name}</h3>
+                  <Chart curveKey="adelboden" day={22} h={180}/>
+                </Card>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ════ SIMULATOR ════ */}
+        {tab==="sim" && (
+          <div style={{maxWidth:920,margin:"0 auto"}}>
+            <h1 style={{fontSize:22,fontWeight:700,color:C.navy,margin:"0 0 4px"}}>What-If Simulator</h1>
+            <p style={{color:C.gray,fontSize:13,margin:"0 0 20px"}}>Szenario-Analyse ohne Produktionsauswirkung</p>
+            <Card style={{padding:"16px 24px",marginBottom:16}}>
+              <div style={{display:"flex",alignItems:"center",gap:16}}>
+                <span style={{fontSize:14,color:C.navy,fontWeight:600,whiteSpace:"nowrap"}}>Basispreis-Delta:</span>
+                <input type="range" min={-20} max={30} step={1} value={simDelta} onChange={e=>setSimDelta(+e.target.value)} style={{flex:1,accentColor:C.blue}}/>
+                <span style={{fontSize:20,fontWeight:700,color:simDelta>0?C.green:C.red,minWidth:60}}>{simDelta>0?"+":""}{simDelta}%</span>
+              </div>
+            </Card>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:20}}>
+              {[{label:"Aktuell (Basis)",delta:0,scenario:false},{label:`Szenario: ${simDelta>0?"+":""}${simDelta}%`,delta:simDelta/100,scenario:true}].map(s=>{
+                const sbp = bp*(1+s.delta);
+                const revBase = 284000;
+                const revChange = s.delta*(1+(-0.41));
+                const rev = Math.round(revBase*(1+revChange));
+                return (
+                  <Card key={s.label}>
+                    <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:16}}>
+                      <h2 style={{margin:0,fontSize:15,color:s.scenario?C.blue:C.navy,fontWeight:700}}>{s.label}</h2>
+                      {s.scenario&&<div style={{background:C.lb,color:C.blue,fontSize:11,padding:"2px 8px",borderRadius:20,fontWeight:600}}>Simulation</div>}
+                    </div>
+                    <PricePreview bp={sbp} ebd={ebd}/>
+                    <div style={{marginTop:16,background:C.light,borderRadius:8,padding:14}}>
+                      <div style={{fontSize:11,color:C.mid,marginBottom:4}}>Erwarteter Revenue (Saison, P50)</div>
+                      <div style={{fontSize:24,fontWeight:700,color:s.scenario&&revChange>0?C.green:s.scenario?C.red:C.navy}}>
+                        CHF {rev.toLocaleString("de-CH")}
+                      </div>
+                      {s.scenario&&<div style={{fontSize:12,color:revChange>0?C.green:C.red,marginTop:4}}>
+                        {revChange>0?"+":""}{(revChange*100).toFixed(1)}% ({revChange>0?"+":""}{(rev-revBase).toLocaleString("de-CH")} CHF) vs. Basis
+                      </div>}
+                    </div>
+                  </Card>
+                );
+              })}
+            </div>
+            <div style={{background:C.lb,borderRadius:12,padding:16,marginTop:16,borderLeft:`4px solid ${C.blue}`}}>
+              <div style={{fontWeight:700,color:C.navy,marginBottom:6,fontSize:14}}>💡 Analyse</div>
+              <div style={{fontSize:13,color:C.gray}}>
+                Basierend auf Preiselastizität ε = −0.41 (DML-Schätzung): Ein Basispreis-Delta von {simDelta>0?"+":""}{simDelta}% führt zu einem Nachfragerückgang von ca. {(Math.abs(simDelta)*0.41).toFixed(1)}%, per Saldo {(simDelta*(1-0.41)).toFixed(1)}% Revenue-Effekt.
+                {Math.abs(simDelta)>15?" Achtung: Bei grossen Preisänderungen steigt die Prognoseunsicherheit.":""}
+              </div>
+            </div>
+          </div>
+        )}
+
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
